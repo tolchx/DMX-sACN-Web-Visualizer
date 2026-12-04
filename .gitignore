@@ -9,3 +9,10 @@ dist/
 
 # Herramientas locales de prueba (no se versionan)
 tools/demo_traffic.js
+
+# grabaciones y logs de la volumétrica
+grabaciones/
+*.rec
+server.log
+health.log
+_informe.html

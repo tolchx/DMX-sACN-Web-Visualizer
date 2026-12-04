@@ -20,6 +20,7 @@ const fs = require('fs');
 const path = require('path');
 
 const dmx = require('./lib/dmx');
+const cetc = require('./lib/cetc');
 
 const PRESETS_DIR = path.join(__dirname, 'presets');
 const INPUT_LABEL = ['Entrada 1', 'Entrada 2'];
@@ -34,6 +35,16 @@ function createApp(opts = {}) {
 
     const app = express();
     app.use(express.json());
+    // CORS: el previewer puede correr desde file:// o desde otro puerto y manda
+    // frames binarios por POST, lo que dispara preflight OPTIONS.
+    app.use((req, res, next) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        res.setHeader('Access-Control-Max-Age', '86400');
+        if (req.method === 'OPTIONS') return res.sendStatus(204);
+        next();
+    });
     app.use(express.static(path.join(__dirname, 'public')));
     const server = http.createServer(app);
     const io = new Server(server);
@@ -324,6 +335,394 @@ function createApp(opts = {}) {
         if (muted) registry.sources[i].delete(u);
         io.emit('bridge-config', config);
         res.json({ ok: true, muted, config });
+    });
+
+    // ------------------------------------------------- CETC volumétrica (20 módulos)
+    // Recibe el canvas de fetas Z del previewer (RGB crudo) y lo reparte en universos
+    // Art-Net/sACN respetando el orden físico real de la instalación.
+    const cetcState = {
+        enabled: false,
+        packing: 'port',          // 'port' (1.600) | 'packed' (1.420) | 'even' (1.440)
+        layout: 'row2',           // 'row2' 1000x240 | 'row1' 2000x120
+        fps: 40,
+        gamma: 2.5,               // gamma nativa de las tiras; 1 = sin corregir
+        patron: 'vangogh',
+        // direccionamiento unicast: cada módulo tiene su propia placa
+        ipMode: 'range',          // 'range' 2.0.0.1..20 | 'list' | 'single'
+        ipBase: '2.0.0.',
+        ipFrom: 1,
+        ipList: null,
+        // respaldo: si el navegador deja de mandar, el servidor genera el patrón
+        fallback: true,
+        fallbackPatron: 'vangogh',
+        fallbackStep: 2,
+        fallbackFps: 10,          // el generador en CPU es caro: no hace falta 40
+        watchdogMs: 3000,
+        tabla: null,
+        emisor: null,
+        convertir: null,
+        destinos: null,
+        ultimoFrame: null,
+        ultimoFrameTs: 0,
+        timer: null,
+        calib: null,              // { universos:Set, rgb:[r,g,b], hasta:ms, etiqueta }
+        stats: { frames: 0, universos: 0, ultimoEnvio: 0, msPorTick: 0, error: null,
+                 fallbackActivo: false, framesFallback: 0, ultimoErrorTs: 0 },
+    };
+    const patronSrv = require('./lib/patron');
+    const rec = require('./lib/rec');
+    const REC_DIR = path.join(__dirname, 'grabaciones');
+    const grabador = new rec.Grabador(REC_DIR);
+    const reproductor = new rec.Reproductor(REC_DIR);
+    let srvTiempo = 0;
+    let bufFallback = null;
+    let ultimoFallbackTs = 0;
+
+    /** IP de destino de un módulo, según el modo de direccionamiento. */
+    function ipDeModulo(m) {
+        if (cetcState.ipMode === 'list' && Array.isArray(cetcState.ipList) && cetcState.ipList[m - 1]) {
+            return cetcState.ipList[m - 1];
+        }
+        if (cetcState.ipMode === 'range') return `${cetcState.ipBase}${cetcState.ipFrom + m - 1}`;
+        return null;   // 'single' -> usa la IP global del bridge
+    }
+
+    /** Destino por universo: en unicast cada módulo recibe lo suyo. */
+    function construirDestinos() {
+        if (!cetcState.tabla) return null;
+        const esUnicast = config.out.targetMode === 'unicast';
+        if (!esUnicast || cetcState.ipMode === 'single') return null;   // destino único global
+        return cetcState.tabla.universos.map((u) => ipDeModulo(u.module));
+    }
+
+    function cetcRebuild() {
+        const tabla = cetc.tablaUniversos(cetcState.packing, cetcState.layout);
+        cetcState.tabla = tabla;
+        cetcState.convertir = cetc.crearConvertidor(tabla);
+        cetcState.emisor = cetc.crearEmisor(tabla, { gamma: cetcState.gamma });
+        cetcState.destinos = construirDestinos();
+        cetcState.ultimoFrame = null;
+        cetcState.ultimoFrameTs = 0;
+        log(`[CETC] ${tabla.universos.length} universos · ${tabla.bytesFrame} B/frame · ${cetcState.packing}/${cetcState.layout} · gamma ${cetcState.gamma}`);
+        return tabla;
+    }
+
+    /** Paquetes sólidos para calibración: sólo los universos pedidos, el resto negro. */
+    let bufNegro = null;
+    function cetcPaquetesCalib(ahora) {
+        const c = cetcState.calib;
+        if (!c || ahora > c.hasta) { cetcState.calib = null; return null; }
+        if (!bufNegro || bufNegro.length !== cetcState.tabla.bytesFrame) {
+            bufNegro = Buffer.alloc(cetcState.tabla.bytesFrame, 0);
+        }
+        const paquetes = cetcState.emisor(bufNegro);
+        // el emisor devuelve los paquetes con los datos; los pisamos con el color pedido
+        for (const i of c.universos) {
+            const pkt = paquetes[i];
+            if (!pkt) continue;
+            for (let d = 18; d < pkt.length; d += 3) {
+                pkt[d] = c.rgb[0]; pkt[d + 1] = c.rgb[1]; pkt[d + 2] = c.rgb[2];
+            }
+        }
+        return paquetes;
+    }
+
+    function cetcTick() {
+        if (!cetcState.enabled || !cetcState.emisor) return;
+        const t0 = Date.now();
+
+        // 1) calibración activa: tiene prioridad sobre el contenido
+        let paquetes = cetcPaquetesCalib(t0);
+        let modo = 'calib';
+
+        if (!paquetes && reproductor.activo) {
+            // 2) reproducción de una toma grabada
+            const f = reproductor.siguiente(t0);
+            const frameRep = f || cetcState.ultimoReplay;
+            if (frameRep) {
+                cetcState.ultimoReplay = frameRep;
+                paquetes = cetcState.emisor(frameRep);
+                modo = 'replay';
+            }
+        }
+
+        if (!paquetes) {
+            // 3) ¿hay frames frescos del cliente?
+            const fresco = cetcState.ultimoFrame && (t0 - cetcState.ultimoFrameTs) <= cetcState.watchdogMs;
+            if (!fresco && cetcState.fallback) {
+                // 3) respaldo: el servidor genera el patrón a su propia cadencia
+                const periodo = 1000 / Math.max(1, Math.min(cetcState.fps, cetcState.fallbackFps));
+                if (!bufFallback || t0 - ultimoFallbackTs >= periodo) {
+                    ultimoFallbackTs = t0;
+                    srvTiempo += periodo / 1000;
+                    bufFallback = patronSrv.generarRGB(srvTiempo, {
+                        layout: cetcState.layout,
+                        patron: cetcState.fallbackPatron,
+                        step: cetcState.fallbackStep,
+                        salida: bufFallback,
+                    });
+                    cetcState.stats.framesFallback++;
+                }
+                paquetes = cetcState.emisor(bufFallback);
+                cetcState.stats.fallbackActivo = true;
+                modo = 'fallback';
+            } else if (cetcState.ultimoFrame) {
+                paquetes = cetcState.emisor(cetcState.ultimoFrame);
+                cetcState.stats.fallbackActivo = false;
+                modo = 'cliente';
+            } else {
+                cetcState.stats.fallbackActivo = false;
+                return;   // sin frame y sin respaldo: no hay nada que mandar todavía
+            }
+        }
+
+        // 4) despacho
+        if (config.out.protocol === 'artnet') {
+            const port = outPort();
+            const destinos = cetcState.destinos;
+            const destFijo = destinos ? null : targetFor(0);
+            for (let i = 0; i < paquetes.length; i++) {
+                const pkt = paquetes[i];
+                const dest = destinos ? destinos[i] : destFijo;
+                outSocket.send(pkt, 0, pkt.length, port, dest || destFijo);
+            }
+            stats.sent.artnet += paquetes.length;
+            cetcState.stats.universos += paquetes.length;
+        } else {
+            const buffers = cetcState.convertir(cetcState.ultimoFrame);
+            const us = cetcState.tabla.universos;
+            for (let i = 0; i < us.length; i++) sendUniverse(us[i].universe, buffers[i]);
+            cetcState.stats.universos += us.length;
+        }
+
+        cetcState.stats.ultimoEnvio = t0;
+        cetcState.stats.modo = modo;
+        cetcState.stats.msPorTick = Date.now() - t0;
+    }
+
+    function cetcStart() {
+        if (cetcState.timer) { clearInterval(cetcState.timer); cetcState.timer = null; }
+        if (!cetcState.enabled) return;
+        if (!cetcState.tabla) cetcRebuild();
+        const hz = Math.max(1, Math.min(120, cetcState.fps || 40));
+        cetcState.timer = setInterval(cetcTick, Math.round(1000 / hz));
+        log(`[CETC] salida activa a ${hz} Hz · ${cetcState.tabla.universos.length} universos`);
+    }
+
+    // Body crudo (RGB sin comprimir) para el frame del previewer
+    const rawFrame = express.raw({ type: ['application/octet-stream', 'application/x-cetc-frame'], limit: '4mb' });
+
+    app.post('/api/cetc/frame', rawFrame, (req, res) => {
+        const esperado = cetc.dimsDe(cetcState.layout);
+        const bytes = esperado.w * esperado.h * 3;
+        if (!req.body || req.body.length !== bytes) {
+            return res.status(400).json({
+                ok: false,
+                error: `frame de ${req.body ? req.body.length : 0} B; se esperan ${bytes} B (${esperado.w}x${esperado.h}x3) para layout ${cetcState.layout}`,
+            });
+        }
+        cetcState.ultimoFrame = req.body;
+        cetcState.ultimoFrameTs = Date.now();
+        cetcState.stats.frames++;
+        if (grabador.activo) grabador.agregar(req.body);
+        res.json({ ok: true, bytes, enabled: cetcState.enabled });
+    });
+
+    app.get('/api/cetc/state', (req, res) => {
+        const tabla = cetcState.tabla || cetc.tablaUniversos(cetcState.packing, cetcState.layout);
+        const dims = cetc.dimsDe(cetcState.layout);
+        const edadFrame = cetcState.ultimoFrameTs ? Date.now() - cetcState.ultimoFrameTs : null;
+        res.json({
+            enabled: cetcState.enabled,
+            packing: cetcState.packing,
+            layout: cetcState.layout,
+            fps: cetcState.fps,
+            gamma: cetcState.gamma,
+            patron: cetcState.patron,
+            ips: { mode: cetcState.ipMode, base: cetcState.ipBase, from: cetcState.ipFrom,
+                   lista: cetcState.ipList, porModulo: [1, 2, 3, 20].map((m) => ipDeModulo(m)) },
+            fallback: { activo: cetcState.stats.fallbackActivo, habilitado: cetcState.fallback,
+                        patron: cetcState.fallbackPatron, step: cetcState.fallbackStep,
+                        fps: cetcState.fallbackFps, watchdogMs: cetcState.watchdogMs },
+            direccionamiento: cetcState.destinos ? 'unicast por módulo' : 'destino único del bridge',
+            universos: tabla.universos.length,
+            bytesPorFrame: tabla.bytesFrame,
+            canvas: `${dims.w}x${dims.h}`,
+            edadUltimoFrameMs: edadFrame,
+            grabacion: grabador.estado(),
+            reproduccion: reproductor.estado(),
+            geometria: cetc.GEOM,
+            stats: cetcState.stats,
+        });
+    });
+
+    app.post('/api/cetc/config', express.json(), (req, res) => {
+        const b = req.body || {};
+        const antes = `${cetcState.packing}/${cetcState.layout}`;
+        const gammaAntes = cetcState.gamma;
+        if (b.packing && ['port', 'packed', 'even'].includes(b.packing)) cetcState.packing = b.packing;
+        if (b.layout && ['row2', 'row1'].includes(b.layout)) cetcState.layout = b.layout;
+        if (b.fps) cetcState.fps = Math.max(1, Math.min(120, parseInt(b.fps, 10) || 40));
+        if (typeof b.enabled === 'boolean') cetcState.enabled = b.enabled;
+        if (b.gamma !== undefined) cetcState.gamma = Math.max(0.1, Math.min(4, Number(b.gamma) || 1));
+        if (b.patron && patronSrv.PATRONES.includes(b.patron)) cetcState.patron = b.patron;
+
+        // direccionamiento unicast por módulo
+        if (b.ipMode && ['range', 'list', 'single'].includes(b.ipMode)) cetcState.ipMode = b.ipMode;
+        if (typeof b.ipBase === 'string') cetcState.ipBase = b.ipBase;
+        if (b.ipFrom !== undefined) cetcState.ipFrom = parseInt(b.ipFrom, 10) || 1;
+        if (Array.isArray(b.ipList)) cetcState.ipList = b.ipList.map(String);
+
+        // respaldo y watchdog
+        if (typeof b.fallback === 'boolean') cetcState.fallback = b.fallback;
+        if (b.fallbackPatron && patronSrv.PATRONES.includes(b.fallbackPatron)) cetcState.fallbackPatron = b.fallbackPatron;
+        if (b.fallbackStep) cetcState.fallbackStep = Math.max(1, Math.min(4, parseInt(b.fallbackStep, 10) || 2));
+        if (b.fallbackFps) cetcState.fallbackFps = Math.max(1, Math.min(60, parseInt(b.fallbackFps, 10) || 10));
+        if (b.watchdogMs) cetcState.watchdogMs = Math.max(500, Math.min(60000, parseInt(b.watchdogMs, 10) || 3000));
+
+        if (`${cetcState.packing}/${cetcState.layout}` !== antes || cetcState.gamma !== gammaAntes) {
+            cetcRebuild();
+        } else {
+            cetcState.destinos = construirDestinos();
+        }
+        cetcStart();
+        const t = cetcState.tabla || cetc.tablaUniversos(cetcState.packing, cetcState.layout);
+        io.emit('cetc-state', { enabled: cetcState.enabled, packing: cetcState.packing, universos: t.universos.length });
+        res.json({
+            ok: true, enabled: cetcState.enabled, packing: cetcState.packing, layout: cetcState.layout,
+            universos: t.universos.length, gamma: cetcState.gamma,
+            unicastPorModulo: !!cetcState.destinos, fallback: cetcState.fallback,
+        });
+    });
+
+    // ------------------------------------------------------------- calibración
+    // Enciende un módulo, un puerto o un universo solo, por N segundos. Sirve para
+    // verificar el cableado y la orientación de cada tira en la sala.
+    app.post('/api/cetc/calib', express.json(), (req, res) => {
+        if (!cetcState.tabla) cetcRebuild();
+        const b = req.body || {};
+        const t = cetcState.tabla;
+        const COLORES = { R: [255, 0, 0], G: [0, 255, 0], B: [0, 0, 255], W: [255, 255, 255],
+                          Y: [255, 255, 0], C: [0, 255, 255], M: [255, 0, 255] };
+        const rgb = COLORES[String(b.color || 'W').toUpperCase()] || COLORES.W;
+        const modo = b.modo || 'modulo';
+        const segundos = Math.max(1, Math.min(120, Number(b.segundos) || 10));
+        const idx = new Set();
+
+        if (modo === 'modulo') {
+            const m = parseInt(b.id, 10);
+            if (!(m >= 1 && m <= 20)) return res.status(400).json({ ok: false, error: 'id de módulo 1..20' });
+            t.universos.forEach((u, i) => { if (u.module === m) idx.add(i); });
+        } else if (modo === 'puerto') {
+            const m = parseInt(b.id, 10);
+            const p = parseInt(b.puerto, 10);
+            t.universos.forEach((u, i) => { if (u.module === m && u.portGlobal === p) idx.add(i); });
+            if (!idx.size) return res.status(400).json({ ok: false, error: `módulo ${m} no tiene puerto ${p}` });
+        } else if (modo === 'universo') {
+            const u = parseInt(b.id, 10);
+            if (!(u >= 0 && u < t.universos.length)) return res.status(400).json({ ok: false, error: 'universo fuera de rango' });
+            idx.add(u);
+        } else {
+            return res.status(400).json({ ok: false, error: 'modo: modulo | puerto | universo' });
+        }
+
+        cetcState.calib = {
+            universos: Array.from(idx), rgb,
+            hasta: Date.now() + segundos * 1000,
+            etiqueta: `${modo} ${b.id}${b.puerto ? '/' + b.puerto : ''}`,
+        };
+        log(`[CETC] calibración: ${cetcState.calib.etiqueta} · ${idx.size} universos · ${segundos}s`);
+        res.json({ ok: true, etiqueta: cetcState.calib.etiqueta, universos: idx.size, segundos, rgb });
+    });
+
+    // ------------------------------------------------- grabación y reproducción
+    app.post('/api/cetc/record/start', express.json(), (req, res) => {
+        if (!cetcState.tabla) cetcRebuild();
+        const b = req.body || {};
+        const dims = cetc.dimsDe(cetcState.layout);
+        const meta = grabador.abrir(b.nombre || `toma_${Date.now()}`, {
+            layout: cetcState.layout, w: dims.w, h: dims.h,
+            bytesFrame: cetcState.tabla.bytesFrame, fps: b.fps || 10,
+        });
+        log(`[CETC] grabando "${meta.nombre}" a ${meta.fps} fps`);
+        res.json({ ok: true, grabando: meta });
+    });
+
+    app.post('/api/cetc/record/stop', express.json(), (req, res) => {
+        const est = grabador.cerrar();
+        log(`[CETC] grabación cerrada: ${est.frames} frames · ${est.mb} MB (comprimido ${est.ratio}x)`);
+        res.json({ ok: true, grabacion: est });
+    });
+
+    app.get('/api/cetc/recordings', (req, res) => {
+        res.json({ grabando: grabador.estado(), reproduciendo: reproductor.estado(),
+                   tomas: reproductor.listar() });
+    });
+
+    app.post('/api/cetc/replay', express.json(), (req, res) => {
+        if (!cetcState.tabla) cetcRebuild();
+        const b = req.body || {};
+        try {
+            const meta = reproductor.cargar(b.nombre);
+            reproductor.loop = b.loop !== false;
+            cetcState.ultimoReplay = null;
+            log(`[CETC] reproduciendo "${meta.nombre}" · ${meta.frames} frames · loop ${reproductor.loop}`);
+            res.json({ ok: true, reproduciendo: reproductor.estado(), meta });
+        } catch (e) {
+            res.status(400).json({ ok: false, error: e.message });
+        }
+    });
+
+    app.post('/api/cetc/replay/stop', express.json(), (req, res) => {
+        const est = reproductor.detener();
+        cetcState.ultimoReplay = null;
+        res.json({ ok: true, reproduciendo: est });
+    });
+
+    app.post('/api/cetc/calib/stop', express.json(), (req, res) => {
+        cetcState.calib = null;
+        res.json({ ok: true });
+    });
+
+    // ------------------------------------------------------------------ health
+    // 200 sólo si la sala está recibiendo datos (del cliente o del respaldo).
+    app.get('/health', (req, res) => {
+        const ahora = Date.now();
+        const edad = cetcState.ultimoFrameTs ? ahora - cetcState.ultimoFrameTs : null;
+        const enviando = cetcState.stats.ultimoEnvio && (ahora - cetcState.stats.ultimoEnvio) < 2000;
+        const problemas = [];
+        if (!cetcState.enabled) problemas.push('emisión desactivada');
+        if (cetcState.enabled && !enviando) problemas.push('no se está enviando nada');
+        if (cetcState.enabled && !cetcState.stats.fallbackActivo && (edad === null || edad > cetcState.watchdogMs)) {
+            problemas.push('el cliente no manda frames y el respaldo está apagado');
+        }
+        if (edad !== null && edad > cetcState.watchdogMs && !cetcState.stats.fallbackActivo) {
+            problemas.push(`último frame hace ${Math.round(edad / 1000)}s`);
+        }
+        const ok = problemas.length === 0;
+        res.status(ok ? 200 : 503).json({
+            ok,
+            estado: cetcState.stats.fallbackActivo ? 'respaldo' : (cetcState.enabled ? 'normal' : 'apagado'),
+            modo: cetcState.stats.modo || null,
+            universos: cetcState.tabla ? cetcState.tabla.universos.length : 0,
+            fps: cetcState.fps,
+            msPorTick: cetcState.stats.msPorTick,
+            edadUltimoFrameMs: edad,
+            framesCliente: cetcState.stats.frames,
+            framesRespaldo: cetcState.stats.framesFallback,
+            ultimoError: cetcState.stats.error,
+            problemas,
+        });
+    });
+
+    // Tabla de ruteo para TouchDesigner / LEDBuild
+    app.get('/api/cetc/routing.tsv', (req, res) => {
+        const packing = ['port', 'packed', 'even'].includes(req.query.packing) ? req.query.packing : cetcState.packing;
+        const filas = cetc.tablaRuteo(packing);
+        const head = 'universe\tmodule\tboard\tport\tport_global\tpx\tchannels\tnet\tsubnet\tuniverse_local';
+        const body = filas.map((f) => [f.universe, f.module, f.board ?? '', f.port ?? '', f.port_global ?? '',
+            f.px, f.channels, f.net, f.subnet, f.universe_local].join('\t')).join('\n');
+        res.type('text/tab-separated-values').send(`${head}\n${body}`);
     });
 
     // ------------------------------------------------------------- config apply
